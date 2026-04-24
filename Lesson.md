@@ -25,6 +25,67 @@ Raspberry Pi にカメラを接続し、AI（物体検出）をリアルタイ�
 
 ---
 
+## 環境セットアップ
+
+### カメラの有効化
+
+Raspberry Pi でカメラを使用するには、事前に有効化が必要です。
+
+```bash
+sudo raspi-config
+```
+
+「Interface Options」→「Camera」→「Enable」を選択して再起動してください。
+
+> **Raspberry Pi OS Bookworm（64bit）** を推奨します。Bullseye 以前では `picamera2` の動作が異なる場合があります。
+
+### ライブラリのインストール
+
+```bash
+pip install numpy
+sudo apt install -y python3-opencv python3-picamera2
+```
+
+---
+
+## カメラの接続
+
+### 使用するモジュール
+
+**Raspberry Pi Camera Module v2**（または互換カメラ）
+
+### 接続手順
+
+1. Raspberry Pi の電源を **必ずオフ** にする
+2. カメラモジュールのリボンケーブルを、Raspberry Pi の **CSI カメラコネクタ** に接続する
+   - コネクタのラッチを引き上げてケーブルを差し込み、ラッチを押し下げて固定する
+   - ケーブルの **金属端子面がHDMI側** を向くように差し込む
+3. 電源を入れて `raspi-config` でカメラを有効化する（下記参照）
+
+### 接続図
+
+```
+┌─────────────────────────────┐
+│      Raspberry Pi 4         │
+│                             │
+│  [CSI Camera Port]          │
+│       ↑                     │
+│  リボンケーブル接続          │
+└─────────────────────────────┘
+         ↑
+  リボンケーブル
+         ↑
+┌─────────────────┐
+│ Camera Module   │
+│  （レンズ面を   │
+│   外側に向ける） │
+└─────────────────┘
+```
+
+> **注意**：カメラケーブルは非常に壊れやすいため、丁寧に扱ってください。
+
+---
+
 ## AI物体検出の仕組み（重要）
 
 AI が物体を検出するまでの流れは以下の通りです：
@@ -49,9 +110,24 @@ AI が物体を検出するまでの流れは以下の通りです：
 
 以下のファイルを **同じフォルダ** に配置してください：
 
-- `yolov4-tiny.cfg`
-- `yolov4-tiny.weights`
-- `coco.names`
+- `yolov4-tiny.cfg` — モデルの構造定義
+- `yolov4-tiny.weights` — 学習済みの重みデータ（約 23 MB）
+- `coco.names` — 検出対象クラス名一覧（80 種類）
+
+### ファイルのダウンロード
+
+ターミナルで以下を実行してください：
+
+```bash
+# 構造定義ファイル
+wget https://raw.githubusercontent.com/AlexeyAB/darknet/master/cfg/yolov4-tiny.cfg
+
+# 学習済みモデル（約23MB）
+wget https://github.com/AlexeyAB/darknet/releases/download/darknet_yolo_v4_pre/yolov4-tiny.weights
+
+# クラス名一覧（80クラス）
+wget https://raw.githubusercontent.com/AlexeyAB/darknet/master/data/coco.names
+```
 
 ---
 
@@ -69,6 +145,9 @@ import time
 # カメラ初期化
 # =========================
 picam2 = Picamera2()
+# 解像度を640x480に設定（デフォルトは高解像度で重いため）
+config = picam2.create_preview_configuration(main={"size": (640, 480)})
+picam2.configure(config)
 picam2.start()
 time.sleep(2)  # カメラ安定待ち
 
@@ -84,54 +163,62 @@ with open("coco.names", "r") as f:
 # =========================
 # メインループ
 # =========================
-while True:
+try:
+    while True:
 
-    # カメラからフレーム取得
-    frame = picam2.capture_array()
-    height, width, _ = frame.shape
+        # カメラからフレーム取得
+        frame = picam2.capture_array()
+        # picamera2はRGB出力→OpenCVはBGRを前提とするため変換
+        frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        height, width, _ = frame.shape
 
-    # --- 前処理 ---
-    # AIに入力できる形式（blob）に変換
-    blob = cv2.dnn.blobFromImage(frame, 1/255.0, (320, 320), swapRB=True)
-    net.setInput(blob)
+        # --- 前処理 ---
+        # AIに入力できる形式（blob）に変換
+        # swapRB=True: BGRをRGBに変換してYOLOモデルへ渡す
+        blob = cv2.dnn.blobFromImage(frame, 1/255.0, (320, 320), swapRB=True)
+        net.setInput(blob)
 
-    # --- AI推論 ---
-    outputs = net.forward(net.getUnconnectedOutLayersNames())
+        # --- AI推論 ---
+        outputs = net.forward(net.getUnconnectedOutLayersNames())
 
-    # --- 結果処理 ---
-    for output in outputs:
-        for detection in output:
-            scores = detection[5:]           # 各クラスのスコア
-            class_id = np.argmax(scores)     # 最も高いスコアのクラス番号
-            confidence = scores[class_id]    # その信頼度
+        # --- 結果処理 ---
+        for output in outputs:
+            for detection in output:
+                scores = detection[5:]           # 各クラスのスコア
+                class_id = np.argmax(scores)     # 最も高いスコアのクラス番号
+                confidence = scores[class_id]    # その信頼度
 
-            # 信頼度が50%以上の検出のみ採用
-            if confidence > 0.5:
-                # バウンディングボックスの座標計算
-                center_x = int(detection[0] * width)
-                center_y = int(detection[1] * height)
-                w = int(detection[2] * width)
-                h = int(detection[3] * height)
-                x = int(center_x - w / 2)
-                y = int(center_y - h / 2)
+                # 信頼度が50%以上の検出のみ採用
+                if confidence > 0.5:
+                    # バウンディングボックスの座標計算
+                    center_x = int(detection[0] * width)
+                    center_y = int(detection[1] * height)
+                    w = int(detection[2] * width)
+                    h = int(detection[3] * height)
+                    x = int(center_x - w / 2)
+                    y = int(center_y - h / 2)
 
-                label = classes[class_id]
+                    label = classes[class_id]
 
-                # 検出枠とラベルを描画
-                cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
-                cv2.putText(frame, f"{label} {confidence:.2f}", (x, y - 10),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+                    # 検出枠とラベルを描画
+                    cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
+                    cv2.putText(frame, f"{label} {confidence:.2f}", (x, y - 10),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
 
-                print(f"Detected: {label} ({confidence:.2f})")
+                    print(f"Detected: {label} ({confidence:.2f})")
 
-    # 映像表示
-    cv2.imshow("AI Detection", frame)
+        # 映像表示
+        cv2.imshow("AI Detection", frame)
 
-    # 'q' キーで終了
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        break
+        # 'q' キーで終了
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            break
 
-cv2.destroyAllWindows()
+except KeyboardInterrupt:
+    print("終了します")
+finally:
+    cv2.destroyAllWindows()
+    picam2.stop()
 ```
 
 ---
@@ -189,14 +276,3 @@ blob = cv2.dnn.blobFromImage(frame, 1/255.0, (320, 320), swapRB=True)
 - AI 物体検出は「映像取得 → 前処理 → 推論 → 描画」の流れ
 - Raspberry Pi でも軽量モデル（YOLOv4-tiny）なら動く
 - `confidence`（信頼度）と解像度がパフォーマンスのキーポイント
-
----
-
-## 次回予告（Week4）
-
-Week3 で動かした AI 検出に、以下を追加してシステムを完成させます：
-
-- 距離センサによるトリガー（近づいたときだけ AI を起動）
-- 検出結果の CSV ログ保存
-- LED による通知
-
